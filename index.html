@@ -1,0 +1,187 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>History Video Studio</title>
+<style>
+:root{color-scheme:light dark}
+body{max-width:720px;margin:auto;padding:20px;font:15px system-ui}
+label{display:block;margin:12px 0 4px}
+input,textarea{box-sizing:border-box;width:100%;font:inherit;padding:8px}
+button{margin:14px 0;padding:10px 18px;font:inherit}
+canvas{width:100%;background:#000}
+</style>
+<h1>History Video Studio</h1>
+<label for="audio">1. Audio upload karein</label><input type="file" id="audio" accept="audio/*">
+<label for="topic">2. Topic, English me (jaise: Roman Empire)</label><input id="topic">
+<label for="srt">3. SRT file</label><input type="file" id="srt" accept=".srt">
+<label for="words">4. Search words, English, story ke order me (optional, comma se alag)</label>
+<textarea id="words" rows="3" placeholder="Colosseum, Julius Caesar, Roman army"></textarea>
+<button id="go">Video banayein</button>
+<p id="status" role="status"></p>
+<canvas id="cv" width="1280" height="720"></canvas>
+<p id="links"></p>
+<script>
+const $ = id => document.getElementById(id);
+const cv = $('cv'), g = cv.getContext('2d');
+const say = t => $('status').textContent = t;
+
+async function search(q, kind) {
+  const u = new URL('https://commons.wikimedia.org/w/api.php');
+  u.search = new URLSearchParams({
+    origin: '*', action: 'query', format: 'json', generator: 'search', gsrnamespace: 6,
+    gsrlimit: 10, gsrsearch: `${q} filetype:${kind}`,
+    prop: 'videoinfo', viprop: 'url|mime|extmetadata|derivatives', viurlwidth: 1280
+  });
+  const j = await (await fetch(u)).json();
+  return Object.values(j.query?.pages || {}).sort((a, b) => a.index - b.index);
+}
+
+// Video pehle, na mile to photo. Ek file dobara nahi.
+async function findMedia(q, used) {
+  for (const kind of ['video', 'bitmap']) {
+    for (const p of await search(q, kind)) {
+      const v = p.videoinfo?.[0];
+      if (!v || used.has(p.title)) continue;
+      const lic = v.extmetadata?.LicenseShortName?.value || '';
+      if (!/^(CC0|CC BY|Public domain)/i.test(lic) || /NC|ND/.test(lic)) continue;
+      let url = v.thumburl || v.url;
+      if (kind === 'video') {
+        const d = (v.derivatives || []).filter(x => x.type.includes('webm') && x.height <= 720)
+          .sort((a, b) => b.height - a.height)[0];
+        if (!d) continue;
+        url = d.src;
+      }
+      try {
+        const res = await fetch(url);
+        if (!res.ok) continue;
+        const el = document.createElement(kind === 'video' ? 'video' : 'img');
+        el.muted = true; el.loop = true;
+        await new Promise((ok, no) => {
+          el[kind === 'video' ? 'onloadeddata' : 'onload'] = ok;
+          el.onerror = no;
+          res.blob().then(b => el.src = URL.createObjectURL(b), no);
+        });
+        used.add(p.title);
+        const who = (v.extmetadata?.Artist?.value || 'Unknown').replace(/<[^>]*>/g, '').trim();
+        return { el, credit: `${p.title} | ${who} | ${lic} | ${v.descriptionurl}` };
+      } catch {}
+    }
+  }
+  return null;
+}
+
+const sec = t => t.trim().replace(',', '.').split(':').reduce((n, x) => n * 60 + Number(x), 0);
+function parseSrt(txt) {
+  return txt.replace(/\r/g, '').split(/\n\s*\n/).map(block => {
+    const lines = block.split('\n');
+    const i = lines.findIndex(l => l.includes('-->'));
+    if (i < 0) return null;
+    const [start, end] = lines[i].split('-->').map(sec);
+    return { start, end, text: lines.slice(i + 1).join(' ').replace(/<[^>]*>/g, '').trim() };
+  }).filter(Boolean);
+}
+
+function draw(el, progress, text) {
+  const w = el.videoWidth || el.naturalWidth, h = el.videoHeight || el.naturalHeight;
+  const s = Math.max(cv.width / w, cv.height / h) * (1 + 0.08 * progress); // halka zoom
+  g.drawImage(el, (cv.width - w * s) / 2, (cv.height - h * s) / 2, w * s, h * s);
+  if (!text) return;
+  g.font = 'bold 44px system-ui'; g.textAlign = 'center';
+  const lines = [''];
+  for (const word of text.split(' ')) {
+    const next = (lines.at(-1) + ' ' + word).trim();
+    if (g.measureText(next).width > cv.width - 100 && lines.at(-1)) lines.push(word);
+    else lines[lines.length - 1] = next;
+  }
+  lines.forEach((l, i) => {
+    const y = cv.height * (cv.height > cv.width ? 0.78 : 0.92) - (lines.length - 1 - i) * 56;
+    g.lineWidth = 8; g.strokeStyle = '#000'; g.strokeText(l, cv.width / 2, y);
+    g.fillStyle = '#fff'; g.fillText(l, cv.width / 2, y);
+  });
+}
+
+function link(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  a.textContent = 'Download ' + name; a.style.marginRight = '16px';
+  $('links').append(a);
+}
+
+$('go').onclick = async () => {
+  const file = $('audio').files[0];
+  const topic = $('topic').value.trim();
+  const srt = $('srt').files[0];
+  const words = $('words').value.split(',').map(x => x.trim()).filter(Boolean);
+  if (!file || !topic || !srt) return say('Audio, topic aur SRT teeno chahiye.');
+  const cues = parseSrt(await srt.text());
+  if (!cues.length) return say('SRT file padhi nahi gayi.');
+  $('go').disabled = true; $('links').textContent = '';
+  const ac = new AudioContext();
+  try {
+    const buf = await ac.decodeAudioData(await file.arrayBuffer());
+
+    const short = buf.duration <= 60;
+    cv.width = short ? 720 : 1280; cv.height = short ? 1280 : 720;
+    const lock = await navigator.wakeLock?.request('screen').catch(() => null);
+
+    // Cut SRT line ke start par, har 4-6 sec ke beech
+    const marks = [0];
+    for (const next of [...cues.map(c => c.start), buf.duration]) {
+      let last = marks.at(-1);
+      while (next - last > 6) marks.push(last += Math.min(5, (next - last) / 2));
+      if (next - last >= 4 && next < buf.duration) marks.push(next);
+    }
+    const scenes = marks.map((start, i) => {
+      const len = (marks[i + 1] ?? buf.duration) - start;
+      const said = cues.filter(c => c.start < start + len && c.end > start).map(c => c.text).join(' ');
+      const auto = (said.match(/[A-Za-z]{5,}/g) || []).sort((a, b) => b.length - a.length)[0];
+      const q = words.length ? words[Math.floor(start / buf.duration * words.length)]
+        : auto ? `${topic} ${auto}` : topic;
+      return { q, start, len };
+    });
+
+    const used = new Set(), credits = [];
+    let last = null;
+    for (const [i, s] of scenes.entries()) {
+      say(`Media dhundh raha hu: ${i + 1}/${scenes.length}`);
+      const m = await findMedia(s.q, used) || await findMedia(topic, used);
+      if (m) { credits.push(m.credit); last = m.el; }
+      s.el = last;
+    }
+    if (!last) throw new Error('Koi CC media nahi mila. Topic badal kar dekhein.');
+
+    const dest = ac.createMediaStreamDestination();
+    const src = ac.createBufferSource();
+    src.buffer = buf; src.connect(dest);
+    const stream = new MediaStream([...cv.captureStream(30).getTracks(), ...dest.stream.getTracks()]);
+    const type = MediaRecorder.isTypeSupported('video/mp4') ? 'video/mp4' : 'video/webm';
+    const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 6e6 });
+    const chunks = [];
+    rec.ondataavailable = e => chunks.push(e.data);
+    rec.onstop = () => {
+      link(new Blob(chunks, { type }), 'history-video.' + type.split('/')[1]);
+      link(new Blob([credits.join('\n')], { type: 'text/plain' }), 'credits.txt');
+      say('Video taiyar hai.'); lock?.release(); navigator.vibrate?.(500); $('go').disabled = false; ac.close();
+    };
+
+    await ac.resume();
+    rec.start(); src.start();
+    const t0 = ac.currentTime;
+    let cur = null;
+    say('Recording... is tab ko khula aur saamne rakhein.');
+    (function frame() {
+      const now = ac.currentTime - t0;
+      if (now >= buf.duration) { cur?.el.pause?.(); return rec.stop(); }
+      const s = scenes.findLast(x => x.start <= now);
+      if (s !== cur) {
+        cur?.el?.pause?.();
+        cur = s;
+        if (s.el?.play) { s.el.currentTime = 0; s.el.play(); }
+      }
+      g.fillStyle = '#000'; g.fillRect(0, 0, cv.width, cv.height);
+      if (s.el) draw(s.el, (now - s.start) / s.len, cues.find(c => now >= c.start && now < c.end)?.text);
+      requestAnimationFrame(frame);
+    })();
+  } catch (e) {
+    say('Error: ' + e.message); $('go').disabled = false; ac.close();
+  }
+};
+</script>
